@@ -166,3 +166,86 @@ not recovered, and the property channels never appear unless subscribed.
 So focus, exposure, white balance, zoom and torch on the phone are NOT
 driven. The plugin does not guess packets for them. Mirror, flip, brightness,
 contrast, saturation and looks are applied locally by ffmpeg.
+
+## iPhone controls: static RE pass for v0.3.0 (2026-12-24)
+
+Source: the same `CameraHub_2.3.0.7295.pkg` (sha256
+`15d91783adf197d356515e604167597853bb1cba77fc73d6485b55d49842dcee`, matches
+the Homebrew cask), x86_64 slice, Rizin 0.8 + string/xref scripts. 100% offline:
+no packet was sent to any phone. Addresses are virtual addresses in the x86_64
+slice (base `0x100000000`). This pass did NOT recover any wire layout, so no new
+iPhone control is implemented. What it did recover:
+
+### Confirmed (read straight from the binary)
+
+**The property set EpocCam/StreamWrap exposes.** `EGAVSourceStreamWrap`'s
+constructor (`func.100bd9d50`, log string `EGAVSourceStreamWrap: Constructed
+with usage type`) registers these properties by name (string refs inside that
+function):
+
+| Property name | String at | Notes recovered next to the call |
+|---|---|---|
+| `SWBrightness`, `SWContrast`, `SWSaturation` | `0x10193a213..` | UVC-style properties |
+| `SWPTZPan`, `SWPTZTilt`, `SWPTZZoom` | `0x10193a238..` | Pan/Tilt/Zoom. Zoom call carries the ints 100, 400, 301 (roles min/max/default not assigned) |
+| `SWSamplingMode`, `SWPlacement` | | |
+| `SWTorchMode` | `0x10193a270` | sample type: swapped double, range -1..1 |
+| `SWMirrored` | `0x10193a27c` | registered twice (sample types: swapped double -1..1, and a char type) |
+| `SWCameraIndex` | `0x10193a287` | swapped double -1..1 |
+| `SWQualityLevel` | | swapped double -1..1 |
+| `SWSnapLens`, `SWSnapSet0`..`SWSnapSet4` | `0x10193a2a4`.. | lens selection; sets use swapped unsigned8 0..255 |
+| `SWCompoundFocus`, `SWAutoFocusSmooth`, `SWAutoFocusRange` | | focus |
+| `SWAutoExposureBias`, `SWAutoExposureMaxDuration`, `SWCompoundExposure` | | exposure (ISO key `intf`, duration key) |
+| `SWCompoundBalance` | | white balance |
+| `SWStabilizationMode`, `SWFieldOfView` | | |
+
+App-side names that map onto them (`EVHAppLogic_WebcamProperty` property ids,
+strings at `0x101914e..`): `CameraIndex`, `CameraMirroring`, `TorchMode`,
+`Bitrate`, `SnapLens`, plus the shared `WhiteBalance*`, `Exposure*`, `Focus*`.
+The UI strings are `StreamWrap Torch Mode`, `StreamWrap Snap Lens`,
+`StreamWrap Mirroring`.
+
+**Properties are not plain FourCC messages.** They are `KVC` properties
+(`EGAVStreamWrapProperty`, `...UVCProperty`, `...JSON*Property`) whose values
+travel as typed samples (`TSampleConverter<TSampleTraits<uint8,0,255>,
+TSwappedSampleTraits<...>>`) and, for the JSON-backed ones, a JSON block
+(`EGAVStreamWrapProperty::SetJson`). So the old assumption "one tag per
+control" was wrong: `Focu`, `Expo` and `WhBa` are not control opcodes.
+
+**What `Focu` / `Expo` / `WhBa` are.** Each appears as an immediate in exactly
+three code groups (`Focu` `0x100be781e`, `0x100bee2b6`, `0x100bef06f`,
+`0x10104760c`, `0x1010494a5`...; `Expo` `0x100bf3560`...; `WhBa`
+`0x100bfef70`...). In `func.100be74d0` the tag is stored as the first dword of
+an in-memory object that also holds three sub-blobs and a list of 0xd0-byte
+nodes, next to a `mEvt` atom header. That is a type id of an app-side object.
+It is not shown to be a field on the wire.
+
+**Stream-info structures** (debug dump functions, strings at `0x100f91a9d`,
+`0x100f96b8d`):
+
+- `SWStreamInfoChannel`: Num, Name (string), Flags, ChannelUUID, SourceUUID,
+  SourceSpecificID, Metadata.
+- `SWStreamInfoVideo`: Image, FrameRate, Track, Flags.
+- `SWStreamInfoTable` is what the `STbS` frame carries; its handler is in
+  `func.100fe1e10` at `0x100fe35a6` and builds the reply `STbK`.
+- `SWStreamInfoProperty` exists as a separate class (wire tag `sIPr`).
+  `sIAu`, `sICh`, `sILg`, `sIPr`, `sITa`, `sIVi` are the stream-info node tags.
+
+**Other tags present as comparison constants in the StreamWrap module**
+(`0x100f00000`..): `sPrq`, `sPrR`, `uPrP`, `uPrS`, `sPRa`, `sPET`, `sMRq`,
+`sMRs`, `sMNt`, `sMFR`, `swMg`, `swAT`, `swDA`, `swDT`, `swNT`, `swST`,
+`tNtD`, `tSKy`. Their roles were not recovered.
+
+### Not confirmed (so NOT implemented)
+
+| Control | State |
+|---|---|
+| zoom (`SWPTZZoom`) | name and numeric constants seen; wire encoding and channel not recovered |
+| torch (`SWTorchMode`) | sample type known (double -1..1); how a value is addressed to the phone not recovered |
+| lens / camera (`SWSnapLens`, `SWCameraIndex`) | same |
+| focus / exposure / white balance (`SWCompound*`) | compound tuple types exist; byte layout not recovered |
+| resolution choice in `STbS` | the table lists 4 video streams, but the per-stream layout (where width/height sit next to the ChannelUUID) was not recovered, and only the 640x480 UUID is known from a capture |
+
+The remaining step is dynamic and was out of bounds for this pass (the phone
+was in use): dump one `STbS`/`STyS` frame from the already working handshake
+(no extra packets) and read the property channels it lists. With that dump the
+`SWStreamInfoChannel` field order above can be matched byte by byte.
